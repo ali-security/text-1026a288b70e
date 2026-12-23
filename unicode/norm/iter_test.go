@@ -38,6 +38,41 @@ func TestIterNext(t *testing.T) {
 	})
 }
 
+// TestIterInvalidUTF8 checks that Next always makes progress on input that
+// ends in an incomplete UTF-8 encoding followed by a combining character.
+// Such input used to make Next return without advancing, so that a loop
+// calling Next until Done never terminated.
+func TestIterInvalidUTF8(t *testing.T) {
+	inputs := []string{
+		"\xf3\xcc\x80",
+		"\xf0\xcc\x80",
+		"\xf4\xcc\x81",
+		"a\xf3\xcc\x80",
+		"à\xf3\xcc\x80",
+	}
+	for f := NFC; f <= NFKD; f++ {
+		for _, s := range inputs {
+			for _, initString := range []bool{false, true} {
+				iter := Iter{}
+				if initString {
+					iter.InitString(f, s)
+				} else {
+					iter.Init(f, []byte(s))
+				}
+				maxCalls := 4*len(s) + 4
+				for n := 0; !iter.Done(); n++ {
+					if n >= maxCalls {
+						t.Errorf("%s: %+q (InitString=%v): Next did not reach Done after %d calls; stuck at position %d",
+							fstr[f], s, initString, n, iter.Pos())
+						break
+					}
+					iter.Next()
+				}
+			}
+		}
+	}
+}
+
 type SegmentTest struct {
 	in  string
 	out []string

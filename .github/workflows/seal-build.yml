@@ -1,0 +1,148 @@
+name: seal-build
+
+on:
+  workflow_dispatch:
+    inputs:
+      test-filter:
+        description: "Space-separated Go test names to run instead of the full suite"
+        required: false
+        default: ""
+
+permissions:
+  contents: read
+
+jobs:
+  build-test:
+    name: build-test (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.23.x"
+          cache: true
+          cache-dependency-path: go.sum
+
+      - name: Create module zip
+        if: matrix.os == 'ubuntu-latest'
+        shell: bash
+        run: |
+          set -euo pipefail
+          helper="$RUNNER_TEMP/modzip"
+          mkdir -p "$helper" "$RUNNER_TEMP/module" "$RUNNER_TEMP/build_output"
+          cat > "$helper/main.go" <<'EOF'
+          package main
+
+          import (
+          	"log"
+          	"os"
+
+          	"golang.org/x/mod/module"
+          	"golang.org/x/mod/zip"
+          )
+
+          func main() {
+          	m := module.Version{Path: os.Args[1], Version: os.Args[2]}
+          	f, err := os.Create(os.Args[4])
+          	if err != nil {
+          		log.Fatal(err)
+          	}
+          	defer f.Close()
+          	if err := zip.CreateFromDir(f, m, os.Args[3]); err != nil {
+          		log.Fatal(err)
+          	}
+          	log.Printf("created module zip: %s", os.Args[4])
+          }
+          EOF
+          (cd "$helper" && go mod init example.com/modzip && go get golang.org/x/mod@v0.17.0)
+          # Pack a copy of the module tree without this Seal-authored workflow
+          # (upstream ships no .github directory), before any build byproducts exist.
+          tar --exclude=.git -cf - . | tar -xf - -C "$RUNNER_TEMP/module"
+          rm -rf "$RUNNER_TEMP/module/.github"
+          (cd "$helper" && go run . golang.org/x/text v0.23.0 "$RUNNER_TEMP/module" "$RUNNER_TEMP/build_output/v0.23.0.zip")
+          unzip -l "$RUNNER_TEMP/build_output/v0.23.0.zip" | tail -1
+
+      - name: Build
+        shell: bash
+        run: go build -v ./...
+
+      - name: Test
+        shell: bash
+        run: |
+          set +e -uo pipefail
+          FILTER="${{ inputs.test-filter }}"
+          rc=0
+          RUN_ARGS=()
+          if [ -n "$FILTER" ]; then
+            RUN_ARGS=(-run "^($(echo "$FILTER" | tr ' ' '|'))$")
+          fi
+          # Full suite (go test ./...). The Unicode/CLDR data-driven tests
+          # (NormalizationTest.txt, BidiTest.txt, IDNA conformance, CLDR tables, ...)
+          # are gated behind the -long flag, which only test binaries linking
+          # internal/testtext (or collate, which declares its own) define; run
+          # those packages with -long and the rest as-is.
+          go list -f '{{.ImportPath}} {{join .TestImports " "}} {{join .XTestImports " "}}' ./... > pkgs.txt
+          LONG_PKGS=$(awk '$1=="golang.org/x/text/collate" || $1=="golang.org/x/text/internal/testtext" || / golang.org\/x\/text\/internal\/testtext( |$)/ {print $1}' pkgs.txt)
+          SHORT_PKGS=$(awk '{print $1}' pkgs.txt | grep -vxF "$LONG_PKGS")
+          echo "packages run with -long: $(echo $LONG_PKGS | wc -w); without: $(echo $SHORT_PKGS | wc -w)"
+          go test -json ${RUN_ARGS[@]+"${RUN_ARGS[@]}"} $SHORT_PKGS > test.json 2>test.err || rc=$?
+          go test -json ${RUN_ARGS[@]+"${RUN_ARGS[@]}"} $LONG_PKGS -long >> test.json 2>>test.err || rc=$?
+          if [ -n "$FILTER" ]; then
+            for t in $FILTER; do
+              jq -e --arg t "$t" 'select(.Action=="run" and .Test!=null and (.Test==$t or (.Test|startswith($t+"/"))))' test.json > /dev/null \
+                || { echo "selected test $t did not run"; rc=1; }
+            done
+          fi
+          cat test.err
+          cat > "$RUNNER_TEMP/summary.jq" <<'EOF'
+          (map(select(.Test != null and .Action == "output"))
+            | group_by(.Package + " " + .Test)
+            | map({key: (.[0].Package + " " + .[0].Test),
+                   value: (map(.Output) | map(select(test("^\\s+\\S+\\.go:[0-9]+:"))) | join(" ") | gsub("\\s+"; " "))})
+            | from_entries) as $msg
+          | {"golang.org/x/text/collate TestCollation": "upstream disables this test unconditionally (reg_test.go:57) pending a CLDR file-format update",
+             "golang.org/x/text/currency TestLinking": "upstream quarantines this test unconditionally as flaky (golang.org/issue/17538)",
+             "golang.org/x/text/language/display TestLinking": "binary-size test builds a GOPATH-style program outside any module, which module-mode go cannot build; forced in GOPATH mode it fails a stale >1.5MB linker-size assertion, so the upstream skip stands",
+             "golang.org/x/text/message TestCountMallocs": "upstream skips the malloc-count check when GOMAXPROCS>1 (multi-core runner); forced with -cpu 1 its thresholds are stale for current Go",
+             "golang.org/x/text/secure/precis TestStringMallocs": "upstream soft check (enforce_test.go:71) that skips instead of failing when the Go compiler leaves allocations; the precis enforcement tests themselves all run and pass"} as $note
+          | (map(select(.Test == null and (.Action == "pass" or .Action == "fail" or .Action == "skip")))
+              | map("\(.Action | ascii_upcase)\t\(.Package)")) as $pkgs
+          | (map(select(.Test != null and .Action == "fail")) | map("FAIL \(.Package) \(.Test)")) as $fails
+          | (map(select(.Test != null and .Action == "skip"))
+              | map("SKIP \(.Package) \(.Test): " +
+                  (($msg[.Package + " " + .Test] // "") as $m
+                   | if $m != "" then $m
+                     elif (.Package | endswith("feature/plural")) then "t.SkipNow() in chkError: subtest ends early after the expected error was returned (by design)"
+                     else "t.SkipNow() without message" end)
+                  + (($note[.Package + " " + .Test] // "") | if . != "" then " [note: " + . + "]" else "" end))) as $skips
+          | ["===== per-package results (PASS/FAIL; SKIP = no test files) ====="] + $pkgs
+            + ["===== failed tests ====="] + $fails
+            + ["===== skipped tests (package test: reason) ====="] + $skips
+            + ["===== test summary =====",
+               "tests passed:  \(map(select(.Test != null and .Action == "pass")) | length)",
+               "tests failed:  \($fails | length)",
+               "tests skipped: \($skips | length)",
+               "packages passed: \(map(select(.Test == null and .Action == "pass")) | length)  packages failed: \(map(select(.Test == null and .Action == "fail")) | length)"]
+          | .[]
+          EOF
+          if [ "$rc" -ne 0 ]; then
+            echo "===== failure output ====="
+            jq -r 'select(.Action=="output") | .Output' test.json | grep -E -B2 -A20 '^([[:space:]]*--- FAIL|FAIL|panic:)' | tail -400
+          fi
+          jq -rs -f "$RUNNER_TEMP/summary.jq" test.json
+          echo "go test exit code: $rc"
+          exit "$rc"
+
+      - name: Upload module zip
+        if: matrix.os == 'ubuntu-latest'
+        uses: actions/upload-artifact@v4
+        with:
+          name: go-module-zip
+          path: ${{ runner.temp }}/build_output/v0.23.0.zip
+          if-no-files-found: error
